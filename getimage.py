@@ -1,180 +1,103 @@
-#coding:utf-8
-import urllib.request
 import os
 import re
-import urllib
-import random
-import socket  
-import time
-import sys
-#import HTMLParser
-import glob
-from reportlab.pdfgen import canvas
-#import Image  #2.x
-import PIL.Image  #3.x
-import shutil
-#import thread
+import config
+import downloader
+import pdf_generator
+import utils
 
+def main():
+    """
+    Main function to orchestrate the scraping, downloading, and PDF conversion process.
+    """
+    utils.setup_directories()
 
-First_year = 2018
-Last_year = 2018
-socket.setdefaulttimeout(3)
-CurrentPath = os.getcwd()
-global DocumentPath
-DocumentPath = CurrentPath + '\\temp'
-SublistPath = DocumentPath +'\\List.txt'
-ErrorLogPath = DocumentPath + '\\Error.txt'
-Image_DocumentPath = DocumentPath +'\\image'
-Pdf_DocumentPath = DocumentPath + '\\pdf'
-ROOT = 'http://www.nongji360.com'
+    for year in range(config.FIRST_YEAR, config.LAST_YEAR + 1):
+        print(f"--- Processing Year: {year} ---")
+        year_page_url = config.YEAR_PAGE_URL_TEMPLATE.format(year=year)
+        year_page_content = downloader.fetch_page_content(year_page_url)
 
+        if not year_page_content:
+            error_msg = f"Failed to fetch main page for year {year} from {year_page_url}. Skipping."
+            utils.log_error(error_msg)
+            print(error_msg)
+            continue
 
-def Error_output(log):
-  try:
-    error_log = open(ErrorLogPath,'a')
-    print(time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()) + " " + log,file=error_log)
-    error_log.close()
-  except:
-    pass
+        try:
+            year_page_decoded = year_page_content.decode('gb18030')
+        except UnicodeDecodeError as e:
+            error_msg = f"Could not decode main page for year {year}. Error: {e}. Skipping."
+            utils.log_error(error_msg)
+            print(error_msg)
+            continue
 
-def Remove_files(file_path):
-  try:
-    shutil.rmtree(file_path)
-  except:  
-    Error_output(file_path + ' deleted Error')
-    pass
+        # The original code used slicing [::2], which suggests duplicate links.
+        # Using a set is a more robust way to get unique volume identifiers.
+        volume_ids = sorted(list(set(re.findall(r"ebooktime=\d*", year_page_decoded))))
 
+        print(f"Found {len(volume_ids)} volumes for {year}.")
 
-def Muti_try_image(url, file, volume, page, sleep_times, total_try_times):
-  global try_times
-  try:
-    time.sleep(sleep_times)
-    connection = urllib.request.urlopen(url)
-    file.write(connection.read())
-    connection.close()
-  except:
-    try_times += 1
-    total_try_times -= 1
-    if total_try_times > 0:
-      sleep_times += 1
-      Muti_try_image(url, file, volume, page, sleep_times, total_try_times)
-    else:
-      pass
+        for volume_id in volume_ids:
+            volume_name = volume_id.lstrip('ebooktime=')
+            print(f"  Processing Volume: {volume_name}")
 
+            volume_page_url = config.VOLUME_PAGE_URL_TEMPLATE.format(volume=volume_id)
+            volume_page_content = downloader.fetch_page_content(volume_page_url)
 
-def Muti_try_year_or_vol(url, year_or_vol, sleep_times, total_try_times):
-    global try_times
-    try:
-     time.sleep(sleep_times)
-     global year_or_vol_page_read
-     year_or_vol_page_req = urllib.request.Request(url)
-     year_or_vol_page_res = urllib.request.urlopen(year_or_vol_page_req)
-     year_or_vol_page_read = year_or_vol_page_res.read()
-     year_or_vol_page_res.close()
-    except:
-     try_times += 1
-     total_try_times -= 1
-     if total_try_times > 0:
-       sleep_times += 1
-       Muti_try_year_or_vol(url, year_or_vol, sleep_times, total_try_times)
-     else:
-       pass
-    return year_or_vol_page_read
+            if not volume_page_content:
+                error_msg = f"Failed to fetch page for volume {volume_name}. Skipping."
+                utils.log_error(error_msg)
+                print(error_msg)
+                continue
 
-def GetPicInfo(img_file):
-    try:    
-        image_file = PIL.Image.open(img_file)
-        return image_file.size[0], image_file.size[1]
-    except:
-        pass
+            try:
+                volume_page_decoded = volume_page_content.decode('gb18030')
+            except UnicodeDecodeError as e:
+                error_msg = f"Could not decode page for volume {volume_name}. Error: {e}. Skipping."
+                utils.log_error(error_msg)
+                print(error_msg)
+                continue
 
-#def Add_acount(c):
-#  global c, lock
-#  lock.acquire()
-#  c = c + 1
- # lock.release()
-#  return c
+            # Extract image URLs and titles
+            image_urls = re.findall(r"img='/pics/ebook/magazine\d/\d*.jpg|img='/pics/ebook/magazine\d/\d*/\w*\d*.jpg", volume_page_decoded)
+            image_titles = re.findall(r"infoTitle='\S*", volume_page_decoded)
 
-#def Down_image(link, pathname):
+            if not image_urls:
+                print(f"    No images found for volume {volume_name}. Skipping.")
+                continue
 
-    
+            # Create a dedicated folder for this volume's images
+            volume_image_path = os.path.join(config.IMAGE_DOCUMENT_PATH, volume_name)
+            os.makedirs(volume_image_path, exist_ok=True)
 
+            # Write titles to the list file
+            try:
+                with open(config.SUBLIST_PATH, 'a', encoding='utf-8') as title_file:
+                    for i, title in enumerate(image_titles):
+                        clean_title = title.strip("'").lstrip('infoTitle=')
+                        title_file.write(f"{volume_name} {i + 1} {clean_title}\n")
+            except IOError as e:
+                error_msg = f"Could not write to sublist file for volume {volume_name}: {e}"
+                utils.log_error(error_msg)
+                print(error_msg)
 
+            # Download all images for the volume
+            print(f"    Downloading {len(image_urls)} images...")
+            for i, img_path_fragment in enumerate(image_urls):
+                full_image_url = config.BASE_URL + img_path_fragment.lstrip("img='")
+                image_save_path = os.path.join(volume_image_path, f"{i + 1}.jpg")
 
-#lock = thread.allocate_lock()
+                if not downloader.download_image(full_image_url, image_save_path):
+                    utils.log_error(f"Failed to download image {full_image_url} for volume {volume_name}")
 
-try:
-  os.makedirs(DocumentPath)
-  os.makedirs(Image_DocumentPath)
-  os.makedirs(Pdf_DocumentPath)
-except:
-  pass
+            # Convert downloaded images to a single PDF
+            pdf_save_path = os.path.join(config.PDF_DOCUMENT_PATH, f"{volume_name}.pdf")
+            pdf_generator.create_pdf_from_images(volume_image_path, pdf_save_path)
 
-for year in range(First_year,Last_year + 1):
-  year_page_url = 'http://www.nongji360.com/e-book/?sy=' + str(year)
-  try_times = 0
-  year_page_content = Muti_try_year_or_vol(year_page_url, year, 0, 6 )
-  year_page_content = year_page_content.decode('gb18030')
-  if try_times > 0:
-     print(str(year) + 'year error' + str(try_times))
-     Error_output('第' + str(year) +'年:下载出错' + str(try_times) +'次 ' + year_page_url)
-  volume_list_temp = re.findall(r"ebooktime=\d*",year_page_content)
-  volume_list = volume_list_temp[::2]
-  volume_list.sort()
-  for volume in volume_list:
-     volume_name = volume.lstrip('ebooktime=')
-     try_times = 0
-     volume_page_content = Muti_try_year_or_vol('http://www.nongji360.com/e-book/view.asp?' + volume, volume_name, 0, 6)
-     volume_page_content = volume_page_content.decode('gb18030')
-     if try_times > 0:
-       print(str(volume_name) + 'vol error' + str(try_times))
-       Error_output('第' + str(volume_name) +'期:下载出错' + str(try_times) +'次 ' + 'http://www.nongji360.com/e-book/view.asp?' + volume)
-     image_url = re.findall(r"img='/pics/ebook/magazine\d/\d*.jpg|img='/pics/ebook/magazine\d/\d*/\w*\d*.jpg",volume_page_content)
-     image_title = re.findall(r"infoTitle='\S*",volume_page_content)
-     s = 1
-     try: 
-       os.makedirs(Image_DocumentPath + '\\'+ volume_name)
-     except:         
-       pass
-     title_file = open (SublistPath,'a')
-     for title in image_title:
-         title = title.strip('\'')
-         print(volume_name +' ' + str(s) + ' ' + title.lstrip('infoTitle=\''),file=title_file)
-         s+=1
-     title_file.close()
-     s = 1
-     for image in image_url:
-         image = image.lstrip("img=\'")
-         image_file = open(Image_DocumentPath + '\\' + volume_name +'\\' + str(s) + '.jpg','wb')
-         try_times = 0
-         Muti_try_image(ROOT + image, image_file, volume_name, s, 0, 6)
-         if try_times > 0:
-             print(volume_name + 'Page'+str(s)+'error' + str(try_times))
-             Error_output('第' + volume_name +'期 第'+str(s)+'页:下载出错' + str(try_times) +'次 ' + ROOT + image) 
-         image_file.close()
-         print(volume_name+'_' + str(s) + '.jpg')
-         s+=1
-     print('Convert to pdf')
-     os.chdir(Image_DocumentPath + '\\' + volume_name + '\\')
-     img_list = glob.glob('*.jpg')
-     img_list.sort(key=lambda x:int(x[:-4]))
-     pdf_file = canvas.Canvas(Pdf_DocumentPath + '\\' + volume_name+'.pdf', pagesize = (840, 1132))
-     for img_file in img_list:
-       try:
-     	     x,y = GetPicInfo(img_file)
-     	     if int(x) * int(y) / 840 > 1132:
-     	 	     pdf_file.drawImage(img_file, 0, 0, 840, 1132)
-     	 	     pdf_file.showPage()
-     	     else:
-     	 	     pdf_file.drawImage(img_file, 0, 0, 840)
-     	 	     pdf_file.showPage()
-       except:
-     	 	pass
-     pdf_file.save()
-     os.chdir(CurrentPath + '\\')
-     print('Convert to pdf finished!')
-     Remove_files(Image_DocumentPath + '\\'+ volume_name)
-Remove_files(Image_DocumentPath)
+            # Clean up the individual image files for the volume
+            utils.remove_directory(volume_image_path)
+            print(f"  Finished processing volume: {volume_name}")
 
+    print("\n--- All tasks completed. ---")
 
-
+if __name__ == "__main__":
+    main()
